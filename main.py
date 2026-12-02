@@ -903,6 +903,10 @@ async def health_handler(_: web.Request) -> web.Response:
 
 
 async def serve() -> None:
+    # HTTPX logs complete request URLs at INFO, and Telegram bot URLs contain
+    # the token. Keep transport loggers disabled to prevent credential leakage.
+    logging.getLogger("httpx").disabled = True
+    logging.getLogger("httpcore").disabled = True
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
