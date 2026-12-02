@@ -1,6 +1,6 @@
 # Telegram Channel Copier
 
-Copies new posts from a public Telegram channel to a destination channel, removing configured source-channel names and promotional links before publishing.
+Copies new posts from several public Telegram channels to one destination, using an inline-button menu to manage channels and removing each source's identity before publishing.
 
 ## Run & Operate
 
@@ -11,7 +11,7 @@ Copies new posts from a public Telegram channel to a destination channel, removi
 - `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
 - `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required bot env: `BOT_TOKEN`, `DATABASE_URL`; choose the destination with `/settarget` in a private Telegram chat
+- Required bot env: `BOT_TOKEN`, `DATABASE_URL`; choose the destination and source list from the private-chat button menu
 
 ## Stack
 
@@ -25,7 +25,8 @@ Copies new posts from a public Telegram channel to a destination channel, removi
 
 ## Where things live
 
-- `main.py` — scraper, source-attribution cleanup, Bot API publishing, database cursor, and `/health`
+- `main.py` — multi-source scraper, cleanup, Bot API publishing, database cursors, and `/health`
+- `telegram_admin.py` — private inline-button menu and admin-only channel management
 - `tests/test_main.py` — cleanup and public-preview parser tests
 - `requirements.txt` — Python runtime dependencies
 - `.env.example` and `README.md` — runtime configuration and deployment instructions
@@ -35,12 +36,12 @@ Copies new posts from a public Telegram channel to a destination channel, removi
 - Posts are sent as new Bot API messages, not forwards, so Telegram adds no “Forwarded from” header.
 - The initial source message ID is stored without copying the existing backlog.
 - The health handler returns a response without querying PostgreSQL.
-- The destination is stored in PostgreSQL after a channel administrator uses the private `/settarget` command; the bot independently verifies its posting permission.
+- The destination and source list are managed through private-chat inline buttons; the bot verifies destination-admin and posting permissions.
 - PostgreSQL and Telegram cannot share a transaction; a crash after posting but before saving the cursor can retry that single post.
 
 ## Product
 
-The bot polls a public channel, removes the configured source channel's visible identity and related promotion, applies optional keyword filtering, and republishes new text/photo/video posts to the destination channel.
+The bot polls multiple public channels, removes each source's visible identity and related promotion, applies optional keyword filtering, and republishes new text/photo/video posts to one destination channel.
 
 ## User preferences
 

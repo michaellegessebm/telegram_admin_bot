@@ -1,19 +1,22 @@
 # Telegram Channel Copier
 
-Copies new posts from a public Telegram channel into a channel where your bot
-has posting permission. Posts are sent as new messages, not forwarded, so
-Telegram does not add a “Forwarded from” header. Before publishing, the bot
-removes the source channel's configured name, `@handle`, matching `t.me` links,
-and promotional blocks that point to that channel.
+Copies new posts from multiple public Telegram channels into one destination
+channel. Manage the destination and source list with inline buttons in a private
+chat with the bot. Posts are sent as new messages, not forwarded, so Telegram
+does not add a “Forwarded from” header. Before publishing, the bot removes each
+source channel's name, `@handle`, matching `t.me` links, and related promotions.
 
 ## What it does
 
-- Reads new posts from Telegram's public web preview every 60 seconds.
+- Reads new posts from each selected channel's public web preview every 60
+  seconds.
 - Skips the existing backlog on first startup, then stores the last processed
   message ID in PostgreSQL to avoid replaying older posts after a restart.
 - Preserves basic Telegram HTML formatting and regular job/application links.
-- Removes the configured source channel identity and `ethio_job1` by default.
-  Use `REMOVE_CHANNELS` to change the additional removal list.
+- Removes each selected source channel's identity, plus names in
+  `REMOVE_CHANNELS` (`ethio_job1` is included by default).
+- Uses the private-chat button menu to add/remove sources and select the
+  destination.
 - Supports optional keyword filtering and a plain-text footer.
 - Copies a photo or video when the public preview exposes its media URL.
 - Serves `GET /health` with `200 OK`; the health handler does not query the
@@ -25,7 +28,7 @@ and promotional blocks that point to that channel.
 - A Telegram bot created through [@BotFather](https://t.me/BotFather).
 - The bot added as an administrator in your destination channel with permission
   to post.
-- A public source channel and a PostgreSQL database from Neon or Supabase.
+- One or more public source channels and a PostgreSQL database from Neon or Supabase.
 
 ## Configure locally
 
@@ -41,9 +44,9 @@ and promotional blocks that point to that channel.
    python main.py
    ```
 
-The first run records the latest visible source post and does not publish older
-posts. Later posts are copied on the next polling cycle. To check health locally,
-open `http://localhost:8080/health`.
+The first run records the latest visible post for each source and does not
+publish older posts. Later posts are copied on the next polling cycle. To check
+health locally, open `http://localhost:8080/health`.
 
 ## Configure the bot
 
@@ -53,24 +56,29 @@ open `http://localhost:8080/health`.
 2. Add the bot to the destination channel as an administrator and enable
    permission to post messages.
 3. Start a private chat with the bot and send `/start`.
-4. In the private chat, send `/settarget @channelusername`. For a private
-   channel, send `/settarget -100...chat_id`.
+4. Tap **Set destination**, then send the destination `@username` or private
+   channel `-100...` ID when prompted.
 5. The bot checks that you administer the selected channel and that it can post
-   there, then stores the destination in PostgreSQL. Use `/target` to confirm it.
-6. Set `SOURCE_CHANNEL` to the public source channel's name without `@`.
+   there, then stores the destination in PostgreSQL.
+6. Tap **Source channels** → **Add source channel**, then send a public
+   channel's `@username` or `t.me` link. Repeat to add more. Use a **Remove**
+   button to stop copying a source.
+7. The bot checks that a source's public preview is readable, records its
+   latest post as the starting point, and copies newer posts only.
 
-The target is selected in Telegram, not through `TARGET_CHANNEL`. Only a user
-who is an administrator of the destination channel can set or view it. For
-private channels, use the channel's numeric `-100...` ID. The bot must already
-be an administrator with permission to post before `/settarget` can succeed.
+Only an administrator of the destination can change the source list or view the
+saved destination. The bot must already be an administrator with permission to
+post. The `/settarget` command remains available, but the button menu is the
+recommended setup flow.
 
 ## PostgreSQL
 
 Create a PostgreSQL database in Neon or Supabase and copy its connection string
 into `DATABASE_URL`. Use the provider's SSL-enabled connection string and keep
 `DATABASE_SSL=require` for hosted databases. The bot creates a small
-`channel_copy_state` table and stores the selected destination in
-`channel_copy_settings`.
+`channel_copy_state` table for each source, stores sources in
+`channel_copy_sources`, and stores the destination in
+`channel_copy_destination`.
 
 The `/health` handler is independent of PostgreSQL and performs no database
 queries. The polling process itself requires a working `DATABASE_URL`.
@@ -95,7 +103,7 @@ queries. The polling process itself requires a working `DATABASE_URL`.
 5. Set the health check path to `/health`. Render provides `PORT`; the app binds
    to it automatically.
 6. Run only one instance of the service because it uses Telegram long polling.
-7. Deploy the service, then DM the bot `/start` and use `/settarget` as described
+7. Deploy the service, then DM the bot `/start` and use its buttons as described
    above. Confirm the Render health check is passing.
 
 ## UptimeRobot
@@ -111,7 +119,7 @@ queries. The polling process itself requires a working `DATABASE_URL`.
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `BOT_TOKEN` | Yes | — | Secret token from @BotFather |
-| `SOURCE_CHANNEL` | No | `jobs_in_ethio` | Public source channel, without `@` |
+| `SOURCE_CHANNEL` | No | `jobs_in_ethio` | Initial public source channel, without `@` |
 | `DATABASE_URL` | Yes | — | PostgreSQL connection URL |
 | `POLL_INTERVAL_SECONDS` | No | `60` | Delay between polling cycles; minimum 5 |
 | `INCLUDE_KEYWORDS` | No | empty | Comma-separated, case-insensitive filter |
@@ -121,9 +129,11 @@ queries. The polling process itself requires a working `DATABASE_URL`.
 | `PORT` | No | `8080` | HTTP health server port |
 | `LOG_LEVEL` | No | `INFO` | Python logging level |
 
-`SOURCE_CHANNEL` is always included in cleanup, even when `REMOVE_CHANNELS` is
-set. When `REMOVE_CHANNELS` is unset, `ethio_job1` is also removed as in the
-original specification. Normal website and application links are retained.
+`SOURCE_CHANNEL` seeds the initial source list on first database setup. Add and
+remove additional channels using the bot's buttons. Each selected source is
+always removed from its copied posts, even when `REMOVE_CHANNELS` is set. When
+`REMOVE_CHANNELS` is unset, `ethio_job1` is also removed. Normal website and
+application links are retained.
 
 ## Important delivery behavior
 

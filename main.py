@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import os
 import re
@@ -87,7 +88,9 @@ def load_settings() -> Settings:
     if not database_url:
         raise ConfigurationError("DATABASE_URL is required.")
 
-    source_channel = os.getenv("SOURCE_CHANNEL", "jobs_in_ethio").strip().lstrip("@")
+    source_channel = (
+        os.getenv("SOURCE_CHANNEL", "jobs_in_ethio").strip().lstrip("@").casefold()
+    )
     if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", source_channel):
         raise ConfigurationError(
             "SOURCE_CHANNEL must be a public Telegram username with 5 to 32 letters, digits, or underscores."
@@ -369,10 +372,66 @@ def parse_public_channel_html(document: str) -> list[ChannelPost]:
     return [posts[message_id] for message_id in sorted(posts)]
 
 
+def extract_public_channel_title(document: str, fallback: str) -> str:
+    soup = BeautifulSoup(document, "lxml")
+    for selector in (
+        ".tgme_channel_info_header_title",
+        ".tgme_page_title",
+        'meta[property="og:title"]',
+    ):
+        node = soup.select_one(selector)
+        if node is None:
+            continue
+        value = (
+            str(node.get("content", "")).strip()
+            if node.name == "meta"
+            else node.get_text(" ", strip=True)
+        )
+        if value and not value.casefold().startswith("telegram:"):
+            return value
+    return fallback
+
+
+def normalize_public_channel_input(value: str) -> str | None:
+    candidate = value.strip()
+    if not candidate:
+        return None
+
+    if candidate.startswith("@"):
+        channel = candidate[1:]
+    elif re.match(r"^(?:t\.me|telegram\.me)/", candidate, re.IGNORECASE):
+        parsed = urlsplit(f"https://{candidate}")
+        path_parts = [part for part in parsed.path.split("/") if part]
+        if path_parts and path_parts[0].casefold() == "s":
+            path_parts = path_parts[1:]
+        if not path_parts:
+            return None
+        channel = path_parts[0]
+    elif "://" in candidate:
+        parsed = urlsplit(candidate)
+        if parsed.hostname not in {"t.me", "telegram.me", "www.t.me", "www.telegram.me"}:
+            return None
+        path_parts = [part for part in parsed.path.split("/") if part]
+        if path_parts and path_parts[0].casefold() == "s":
+            path_parts = path_parts[1:]
+        if not path_parts:
+            return None
+        channel = path_parts[0]
+    else:
+        channel = candidate
+
+    if channel.casefold() == "s":
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", channel):
+        return None
+    return channel.casefold()
+
+
 class ChannelScraper:
     def __init__(self, client: httpx.AsyncClient, source_channel: str) -> None:
         self.client = client
         self.source_channel = source_channel
+        self.channel_title = f"@{source_channel}"
 
     async def fetch_latest(self) -> list[ChannelPost]:
         url = f"https://t.me/s/{self.source_channel}"
@@ -386,6 +445,10 @@ class ChannelScraper:
         except httpx.HTTPError:
             raise RuntimeError("Could not reach the Telegram public preview.") from None
 
+        self.channel_title = extract_public_channel_title(
+            response.text,
+            f"@{self.source_channel}",
+        )
         posts = parse_public_channel_html(response.text)
         if not posts:
             raise RuntimeError(
@@ -402,35 +465,111 @@ class StateStore:
 
     async def initialize(self) -> None:
         async with self.pool.acquire() as connection:
-            await connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS channel_copy_state (
-                    source_channel TEXT PRIMARY KEY,
-                    last_message_id BIGINT NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            async with connection.transaction():
+                await connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS channel_copy_state (
+                        source_channel TEXT PRIMARY KEY,
+                        last_message_id BIGINT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
                 )
-                """
-            )
-            await connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS channel_copy_settings (
-                    source_channel TEXT PRIMARY KEY,
-                    target_channel TEXT NOT NULL,
-                    target_title TEXT NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                await connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS channel_copy_settings (
+                        source_channel TEXT PRIMARY KEY,
+                        target_channel TEXT NOT NULL,
+                        target_title TEXT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
                 )
-                """
-            )
+                await connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS channel_copy_sources (
+                        source_channel TEXT PRIMARY KEY,
+                        source_title TEXT NOT NULL,
+                        added_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                await connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS channel_copy_destination (
+                        id SMALLINT PRIMARY KEY CHECK (id = 1),
+                        target_channel TEXT NOT NULL,
+                        target_title TEXT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                await connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS channel_copy_metadata (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """
+                )
+                await connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS bot_pending_actions (
+                        user_id BIGINT PRIMARY KEY,
+                        action TEXT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
 
-    async def get_last_message_id(self) -> int | None:
+                sources_initialized = await connection.fetchval(
+                    "SELECT value FROM channel_copy_metadata WHERE key = 'sources_initialized'"
+                )
+                if sources_initialized is None:
+                    await connection.execute(
+                        """
+                        INSERT INTO channel_copy_sources (source_channel, source_title)
+                        VALUES ($1, $2)
+                        ON CONFLICT (source_channel) DO NOTHING
+                        """,
+                        self.source_channel,
+                        f"@{self.source_channel}",
+                    )
+                    await connection.execute(
+                        """
+                        INSERT INTO channel_copy_metadata (key, value)
+                        VALUES ('sources_initialized', 'true')
+                        """
+                    )
+
+                # Preserve a destination selected by the earlier single-source
+                # version when upgrading an existing installation.
+                await connection.execute(
+                    """
+                    INSERT INTO channel_copy_destination
+                        (id, target_channel, target_title, updated_at)
+                    SELECT 1, target_channel, target_title, updated_at
+                    FROM channel_copy_settings
+                    WHERE TRUE
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    ON CONFLICT (id) DO NOTHING
+                    """
+                )
+
+    async def get_last_message_id(self, source_channel: str | None = None) -> int | None:
         async with self.pool.acquire() as connection:
             value = await connection.fetchval(
                 "SELECT last_message_id FROM channel_copy_state WHERE source_channel = $1",
-                self.source_channel,
+                source_channel or self.source_channel,
             )
         return int(value) if value is not None else None
 
-    async def save_last_message_id(self, message_id: int) -> None:
+    async def save_last_message_id(
+        self,
+        message_id: int,
+        source_channel: str | None = None,
+    ) -> None:
         async with self.pool.acquire() as connection:
             await connection.execute(
                 """
@@ -440,20 +579,94 @@ class StateStore:
                 DO UPDATE SET last_message_id = EXCLUDED.last_message_id,
                               updated_at = EXCLUDED.updated_at
                 """,
-                self.source_channel,
+                source_channel or self.source_channel,
                 message_id,
                 datetime.now(timezone.utc),
             )
+
+    async def get_source_channels(self) -> list[tuple[str, str]]:
+        async with self.pool.acquire() as connection:
+            rows = await connection.fetch(
+                """
+                SELECT source_channel, source_title
+                FROM channel_copy_sources
+                ORDER BY added_at, source_channel
+                """
+            )
+        return [(str(row["source_channel"]), str(row["source_title"])) for row in rows]
+
+    async def update_source_title(self, source_channel: str, source_title: str) -> None:
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                """
+                UPDATE channel_copy_sources
+                SET source_title = $2
+                WHERE source_channel = $1 AND source_title <> $2
+                """,
+                source_channel,
+                source_title,
+            )
+
+    async def add_source_channel(
+        self,
+        source_channel: str,
+        source_title: str,
+        first_message_id: int,
+    ) -> bool:
+        async with self.pool.acquire() as connection:
+            async with connection.transaction():
+                inserted = await connection.fetchval(
+                    """
+                    INSERT INTO channel_copy_sources (source_channel, source_title)
+                    VALUES ($1, $2)
+                    ON CONFLICT (source_channel) DO NOTHING
+                    RETURNING source_channel
+                    """,
+                    source_channel,
+                    source_title,
+                )
+                if inserted is None:
+                    return False
+                await connection.execute(
+                    """
+                    INSERT INTO channel_copy_state
+                        (source_channel, last_message_id, updated_at)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (source_channel) DO NOTHING
+                    """,
+                    source_channel,
+                    first_message_id,
+                    datetime.now(timezone.utc),
+                )
+        return True
+
+    async def remove_source_channel(self, source_channel: str) -> bool:
+        async with self.pool.acquire() as connection:
+            async with connection.transaction():
+                deleted = await connection.fetchval(
+                    """
+                    DELETE FROM channel_copy_sources
+                    WHERE source_channel = $1
+                    RETURNING source_channel
+                    """,
+                    source_channel,
+                )
+                if deleted is None:
+                    return False
+                await connection.execute(
+                    "DELETE FROM channel_copy_state WHERE source_channel = $1",
+                    source_channel,
+                )
+        return True
 
     async def get_target_channel(self) -> tuple[str, str] | None:
         async with self.pool.acquire() as connection:
             row = await connection.fetchrow(
                 """
                 SELECT target_channel, target_title
-                FROM channel_copy_settings
-                WHERE source_channel = $1
+                FROM channel_copy_destination
+                WHERE id = 1
                 """,
-                self.source_channel,
             )
         if row is None:
             return None
@@ -463,18 +676,55 @@ class StateStore:
         async with self.pool.acquire() as connection:
             await connection.execute(
                 """
-                INSERT INTO channel_copy_settings
-                    (source_channel, target_channel, target_title, updated_at)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (source_channel)
+                INSERT INTO channel_copy_destination
+                    (id, target_channel, target_title, updated_at)
+                VALUES (1, $1, $2, $3)
+                ON CONFLICT (id)
                 DO UPDATE SET target_channel = EXCLUDED.target_channel,
                               target_title = EXCLUDED.target_title,
                               updated_at = EXCLUDED.updated_at
                 """,
-                self.source_channel,
                 channel_id,
                 title,
                 datetime.now(timezone.utc),
+            )
+
+    async def set_pending_action(self, user_id: int, action: str) -> None:
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO bot_pending_actions (user_id, action, updated_at)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (user_id)
+                DO UPDATE SET action = EXCLUDED.action, updated_at = EXCLUDED.updated_at
+                """,
+                user_id,
+                action,
+                datetime.now(timezone.utc),
+            )
+
+    async def get_pending_action(self, user_id: int) -> str | None:
+        async with self.pool.acquire() as connection:
+            action = await connection.fetchval(
+                """
+                SELECT action
+                FROM bot_pending_actions
+                WHERE user_id = $1 AND updated_at > NOW() - INTERVAL '30 minutes'
+                """,
+                user_id,
+            )
+            if action is None:
+                await connection.execute(
+                    "DELETE FROM bot_pending_actions WHERE user_id = $1",
+                    user_id,
+                )
+        return str(action) if action is not None else None
+
+    async def clear_pending_action(self, user_id: int) -> None:
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                "DELETE FROM bot_pending_actions WHERE user_id = $1",
+                user_id,
             )
 
 
@@ -547,7 +797,7 @@ class TelegramPublisher:
     async def get_updates(self, offset: int | None) -> list[dict[str, Any]]:
         data: dict[str, Any] = {
             "timeout": 25,
-            "allowed_updates": '["message"]',
+            "allowed_updates": json.dumps(["message", "callback_query"]),
         }
         if offset is not None:
             data["offset"] = offset
@@ -591,15 +841,43 @@ class TelegramPublisher:
                 },
             )
 
-    async def send_admin_reply(self, chat_id: int, text: str) -> None:
+    async def send_admin_reply(
+        self,
+        chat_id: int,
+        text: str,
+        keyboard: dict[str, Any] | None = None,
+    ) -> None:
+        data: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": "true",
+        }
+        if keyboard is not None:
+            data["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
         await self._call(
             "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": text,
-                "disable_web_page_preview": "true",
-            },
+            data,
         )
+
+    async def edit_admin_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        keyboard: dict[str, Any] | None = None,
+    ) -> None:
+        data: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": "true",
+        }
+        if keyboard is not None:
+            data["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
+        await self._call("editMessageText", data)
+
+    async def answer_callback(self, callback_query_id: str) -> None:
+        await self._call("answerCallbackQuery", {"callback_query_id": callback_query_id})
 
     async def publish(
         self,
@@ -659,236 +937,81 @@ def can_telegram_bot_post(member: dict[str, Any]) -> bool:
     )
 
 
-class AdminCommandHandler:
-    def __init__(
-        self,
-        publisher: TelegramPublisher,
-        store: StateStore,
-        bot_id: int,
-    ) -> None:
-        self.publisher = publisher
-        self.store = store
-        self.bot_id = bot_id
-
-    async def _is_target_admin(self, target_id: str, user_id: int) -> bool:
-        try:
-            member = await self.publisher._call(
-                "getChatMember",
-                {"chat_id": target_id, "user_id": user_id},
-            )
-        except TelegramAPIError:
-            return False
-        return isinstance(member, dict) and is_telegram_admin(member)
-
-    async def _set_target(
-        self,
-        private_chat_id: int,
-        user_id: int,
-        requested_channel: str,
-    ) -> None:
-        if not requested_channel.startswith("@") and not re.fullmatch(
-            r"-100\d+", requested_channel
-        ):
-            await self.publisher.send_admin_reply(
-                private_chat_id,
-                "Use /settarget @channelusername or /settarget -1001234567890.",
-            )
-            return
-
-        try:
-            target = await self.publisher._call(
-                "getChat",
-                {"chat_id": requested_channel},
-            )
-            if not isinstance(target, dict) or target.get("type") != "channel":
-                await self.publisher.send_admin_reply(
-                    private_chat_id,
-                    "That destination could not be verified as a Telegram channel.",
-                )
-                return
-
-            target_id = str(target["id"])
-            bot_member = await self.publisher._call(
-                "getChatMember",
-                {"chat_id": target_id, "user_id": self.bot_id},
-            )
-            if not isinstance(bot_member, dict) or not can_telegram_bot_post(bot_member):
-                await self.publisher.send_admin_reply(
-                    private_chat_id,
-                    "Add this bot as a channel administrator with permission to post, then try again.",
-                )
-                return
-
-            if not await self._is_target_admin(target_id, user_id):
-                await self.publisher.send_admin_reply(
-                    private_chat_id,
-                    "Only an administrator of that channel can set it as the destination.",
-                )
-                return
-        except (TelegramAPIError, KeyError):
-            await self.publisher.send_admin_reply(
-                private_chat_id,
-                "I could not verify that channel. Add the bot as an administrator and check the channel name or ID.",
-            )
-            return
-
-        title = str(target.get("title") or target.get("username") or target_id)
-        await self.store.set_target_channel(target_id, title)
-        await self.publisher.send_admin_reply(
-            private_chat_id,
-            f"Destination set to {title}. New source posts will be sent there.",
-        )
-
-    async def handle_update(self, update: dict[str, Any]) -> None:
-        message = update.get("message")
-        if not isinstance(message, dict):
-            return
-        chat = message.get("chat")
-        sender = message.get("from")
-        if (
-            not isinstance(chat, dict)
-            or chat.get("type") != "private"
-            or not isinstance(sender, dict)
-            or not isinstance(sender.get("id"), int)
-            or not isinstance(chat.get("id"), int)
-        ):
-            return
-
-        text = message.get("text")
-        if not isinstance(text, str) or not text.startswith("/"):
-            return
-        parts = text.split(maxsplit=1)
-        command = parts[0].split("@", 1)[0].casefold()
-        argument = parts[1].strip() if len(parts) == 2 else ""
-        private_chat_id = chat["id"]
-        user_id = sender["id"]
-
-        if command in {"/start", "/help"}:
-            await self.publisher.send_admin_reply(
-                private_chat_id,
-                "To choose the destination, add this bot as a channel administrator, "
-                "then send /settarget @channelusername here. For a private channel, "
-                "send /settarget followed by its -100... ID. Only an administrator "
-                "of that channel can select it. Use /target to check the current destination.",
-            )
-            return
-
-        if command == "/settarget":
-            if not argument:
-                await self.publisher.send_admin_reply(
-                    private_chat_id,
-                    "Send /settarget @channelusername or /settarget -1001234567890.",
-                )
-                return
-            await self._set_target(private_chat_id, user_id, argument)
-            return
-
-        if command == "/target":
-            configured = await self.store.get_target_channel()
-            if configured is None:
-                await self.publisher.send_admin_reply(
-                    private_chat_id,
-                    "No destination is set. Use /settarget @channelusername.",
-                )
-                return
-            target_id, title = configured
-            if not await self._is_target_admin(target_id, user_id):
-                await self.publisher.send_admin_reply(
-                    private_chat_id,
-                    "Only an administrator of the destination channel can view it.",
-                )
-                return
-            await self.publisher.send_admin_reply(
-                private_chat_id,
-                f"Current destination: {title}.",
-            )
-            return
-
-        await self.publisher.send_admin_reply(
-            private_chat_id,
-            "Commands: /settarget @channelusername, /target, /help.",
-        )
-
-    async def run(self) -> None:
-        offset: int | None = None
-        while True:
-            try:
-                updates = await self.publisher.get_updates(offset)
-                for update in updates:
-                    update_id = update.get("update_id")
-                    if isinstance(update_id, int):
-                        offset = update_id + 1
-                    try:
-                        await self.handle_update(update)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        LOGGER.error("Could not handle a Telegram admin command: %s", exc)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                LOGGER.error("Admin command polling failed: %s", exc)
-                await asyncio.sleep(5)
-
-
 async def poll_forever(
     settings: Settings,
-    scraper: ChannelScraper,
     publisher: TelegramPublisher,
     store: StateStore,
 ) -> None:
-    last_message_id = await store.get_last_message_id()
-    if last_message_id is None:
-        while last_message_id is None:
-            try:
-                existing_posts = await scraper.fetch_latest()
-                latest_id = max(post.message_id for post in existing_posts)
-                await store.save_last_message_id(latest_id)
-                last_message_id = latest_id
-                LOGGER.info(
-                    "First run: recorded latest source post %s without copying earlier posts.",
-                    latest_id,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                LOGGER.error("Could not establish the initial post cursor: %s", exc)
-                await asyncio.sleep(settings.poll_interval_seconds)
-
     while True:
         try:
-            posts = await scraper.fetch_latest()
-            last_message_id = await store.get_last_message_id()
+            sources = await store.get_source_channels()
             configured_target = await store.get_target_channel()
-            if last_message_id is None:
-                raise RuntimeError("Post cursor was not initialized.")
-
-            for post in posts:
-                if post.message_id <= last_message_id:
-                    continue
-                if configured_target is None:
-                    LOGGER.info(
-                        "Destination is not set; waiting for a channel administrator to use /settarget."
+            for source_channel, source_title in sources:
+                try:
+                    scraper = ChannelScraper(
+                        publisher.client,
+                        source_channel,
                     )
-                    break
+                    posts = await scraper.fetch_latest()
+                    await store.update_source_title(
+                        source_channel,
+                        scraper.channel_title,
+                    )
+                    last_message_id = await store.get_last_message_id(source_channel)
+                    if last_message_id is None:
+                        latest_id = max(post.message_id for post in posts)
+                        await store.save_last_message_id(latest_id, source_channel)
+                        LOGGER.info(
+                            "Initialized %s at post %s without copying its backlog.",
+                            source_title,
+                            latest_id,
+                        )
+                        continue
 
-                cleaned_html = clean_post_html(
-                    post.html_text,
-                    settings.remove_channels,
-                    settings.custom_footer,
-                )
-                if matches_keywords(cleaned_html, settings.include_keywords):
-                    await publisher.publish(post, cleaned_html, configured_target[0])
-                    LOGGER.info("Copied source post %s.", post.message_id)
-                else:
-                    LOGGER.info("Skipped source post %s because it did not match filters.", post.message_id)
+                    for post in posts:
+                        if post.message_id <= last_message_id:
+                            continue
+                        if configured_target is None:
+                            LOGGER.info(
+                                "Destination is not set; waiting for a channel administrator."
+                            )
+                            break
 
-                # Advance after each post so a restart does not replay older
-                # content. Telegram and PostgreSQL cannot share one transaction,
-                # so a crash between sendMessage and this write can still retry
-                # that one post.
-                await store.save_last_message_id(post.message_id)
-                last_message_id = post.message_id
+                        cleanup_values = [*settings.remove_channels, source_channel]
+                        title = scraper.channel_title
+                        if (
+                            title != f"@{source_channel}"
+                            and (len(title) >= 8 or " " in title.strip())
+                        ):
+                            cleanup_values.append(title)
+                        cleanup_channels = tuple(dict.fromkeys(cleanup_values))
+                        cleaned_html = clean_post_html(
+                            post.html_text,
+                            cleanup_channels,
+                            settings.custom_footer,
+                        )
+                        if matches_keywords(cleaned_html, settings.include_keywords):
+                            await publisher.publish(post, cleaned_html, configured_target[0])
+                            LOGGER.info(
+                                "Copied post %s from %s.",
+                                post.message_id,
+                                source_title,
+                            )
+                        else:
+                            LOGGER.info(
+                                "Skipped post %s from %s because it did not match filters.",
+                                post.message_id,
+                                source_title,
+                            )
+
+                        # Telegram and PostgreSQL cannot share a transaction;
+                        # a crash between publishing and saving can retry one post.
+                        await store.save_last_message_id(post.message_id, source_channel)
+                        last_message_id = post.message_id
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOGGER.error("Polling %s failed: %s", source_title, exc)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -903,6 +1026,8 @@ async def health_handler(_: web.Request) -> web.Response:
 
 
 async def serve() -> None:
+    from telegram_admin import AdminCommandHandler
+
     # HTTPX logs complete request URLs at INFO, and Telegram bot URLs contain
     # the token. Keep transport loggers disabled to prevent credential leakage.
     logging.getLogger("httpx").disabled = True
@@ -933,16 +1058,24 @@ async def serve() -> None:
             try:
                 store = StateStore(pool, settings.source_channel)
                 await store.initialize()
-                scraper = ChannelScraper(http_client, settings.source_channel)
                 publisher = TelegramPublisher(
                     http_client,
                     settings.bot_token,
                 )
                 bot_id = await publisher.verify_polling_ready()
-                commands = AdminCommandHandler(publisher, store, bot_id)
+                commands = AdminCommandHandler(
+                    publisher,
+                    store,
+                    bot_id,
+                    scraper_factory=ChannelScraper,
+                    telegram_api_error=TelegramAPIError,
+                    can_bot_post=can_telegram_bot_post,
+                    is_admin=is_telegram_admin,
+                    normalize_channel=normalize_public_channel_input,
+                )
                 async with asyncio.TaskGroup() as task_group:
                     task_group.create_task(
-                        poll_forever(settings, scraper, publisher, store),
+                        poll_forever(settings, publisher, store),
                         name="source-channel-poller",
                     )
                     task_group.create_task(
