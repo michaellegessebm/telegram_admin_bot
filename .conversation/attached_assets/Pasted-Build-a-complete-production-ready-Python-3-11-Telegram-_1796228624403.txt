@@ -1,0 +1,30 @@
+Build a complete, production-ready Python 3.11+ Telegram channel-copier bot that monitors the public Telegram channel `@jobs_in_ethio` (`https://t.me/s/jobs_in_ethio`) and uses my @BotFather bot (`BOT_TOKEN`) to cleanly republish new job posts into my own Telegram channel (`TARGET_CHANNEL`).
+
+Target Deployment & Database:
+- Designed to run on Render as a Web Service (listening on `PORT`, default `8080`).
+- Include a fast HTTP `GET /health` endpoint returning `200 OK` (with zero database queries) so UptimeRobot can ping it every 5 minutes without hitting DB limits.
+- Use PostgreSQL (Neon or Supabase via `DATABASE_URL` with `asyncpg`) to persist the last copied message ID so restarts never send duplicate posts or spam old history on first launch.
+
+Environment Variables:
+- `BOT_TOKEN`: Token from @BotFather (bot is an admin with Post Messages permission in `TARGET_CHANNEL`)
+- `SOURCE_CHANNEL`: Default `jobs_in_ethio` (without `@`)
+- `TARGET_CHANNEL`: My destination channel `@username` or `-100...` chat ID
+- `DATABASE_URL`: PostgreSQL connection string
+- `POLL_INTERVAL_SECONDS`: Default `60`
+- `INCLUDE_KEYWORDS`: Optional comma-separated filter keywords (e.g., `NGO,IT,Remote`); if empty, copy all new posts
+- `CUSTOM_FOOTER`: Optional custom footer text/link for my channel appended to each post
+
+Core Features:
+1. Public Channel Web Preview Scraper (`https://t.me/s/<SOURCE_CHANNEL>`):
+   - Fetch HTML asynchronously using `httpx` with realistic browser headers and parse posts with `BeautifulSoup` (`lxml`).
+   - Extract post ID (`data-post`), formatted HTML text/links (`<br>`, `<b>`, `<i>`, `<a href>`), photo URLs, and video URLs.
+   - On the very first run (when no state exists in DB), save the latest post ID without reposting old backlog.
+2. Text Cleanup & Filtering:
+   - Strip `@jobs_in_ethio` and `@ethio_job1` mentions or promotional lines from the source text, and optionally append `CUSTOM_FOOTER`.
+   - If `INCLUDE_KEYWORDS` is set, only repost listings containing at least one keyword (case-insensitive).
+3. Telegram Bot API Publisher:
+   - Publish posts cleanly using `sendMessage`, `sendPhoto`, or `sendVideo` with `parse_mode="HTML"` (so there is no "Forwarded from" header).
+   - Handle Telegram caption limits (1024 chars for media captions—if text is longer, send the photo/video first and the full text right after) and handle HTTP 429 rate limits gracefully.
+
+Deliverables:
+- `main.py`, `requirements.txt`, `.env.example`, and a concise `README.md` with step-by-step setup instructions for @BotFather, Neon/Supabase Postgres, Render Web Service, and UptimeRobot.
