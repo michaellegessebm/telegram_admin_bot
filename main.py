@@ -59,7 +59,6 @@ class TelegramAPIError(RuntimeError):
 class Settings:
     bot_token: str
     source_channel: str
-    target_channel: str
     database_url: str
     poll_interval_seconds: int
     include_keywords: tuple[str, ...]
@@ -82,12 +81,9 @@ def load_settings() -> Settings:
     load_dotenv()
 
     bot_token = os.getenv("BOT_TOKEN", "").strip()
-    target_channel = os.getenv("TARGET_CHANNEL", "").strip()
     database_url = os.getenv("DATABASE_URL", "").strip()
     if not bot_token:
         raise ConfigurationError("BOT_TOKEN is required.")
-    if not target_channel:
-        raise ConfigurationError("TARGET_CHANNEL is required.")
     if not database_url:
         raise ConfigurationError("DATABASE_URL is required.")
 
@@ -96,12 +92,6 @@ def load_settings() -> Settings:
         raise ConfigurationError(
             "SOURCE_CHANNEL must be a public Telegram username with 5 to 32 letters, digits, or underscores."
         )
-    if target_channel.startswith("@"):
-        if not re.fullmatch(r"@[A-Za-z0-9_]{5,32}", target_channel):
-            raise ConfigurationError("TARGET_CHANNEL must be a valid @channel username or -100... ID.")
-    elif not re.fullmatch(r"-100\d+", target_channel):
-        raise ConfigurationError("TARGET_CHANNEL must be a valid @channel username or -100... ID.")
-
     try:
         poll_interval = int(os.getenv("POLL_INTERVAL_SECONDS", "60"))
         port = int(os.getenv("PORT", "8080"))
@@ -134,7 +124,6 @@ def load_settings() -> Settings:
     return Settings(
         bot_token=bot_token,
         source_channel=source_channel,
-        target_channel=target_channel,
         database_url=database_url,
         poll_interval_seconds=poll_interval,
         include_keywords=tuple(
@@ -422,6 +411,16 @@ class StateStore:
                 )
                 """
             )
+            await connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_copy_settings (
+                    source_channel TEXT PRIMARY KEY,
+                    target_channel TEXT NOT NULL,
+                    target_title TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
 
     async def get_last_message_id(self) -> int | None:
         async with self.pool.acquire() as connection:
@@ -446,24 +445,54 @@ class StateStore:
                 datetime.now(timezone.utc),
             )
 
+    async def get_target_channel(self) -> tuple[str, str] | None:
+        async with self.pool.acquire() as connection:
+            row = await connection.fetchrow(
+                """
+                SELECT target_channel, target_title
+                FROM channel_copy_settings
+                WHERE source_channel = $1
+                """,
+                self.source_channel,
+            )
+        if row is None:
+            return None
+        return str(row["target_channel"]), str(row["target_title"])
+
+    async def set_target_channel(self, channel_id: str, title: str) -> None:
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO channel_copy_settings
+                    (source_channel, target_channel, target_title, updated_at)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (source_channel)
+                DO UPDATE SET target_channel = EXCLUDED.target_channel,
+                              target_title = EXCLUDED.target_title,
+                              updated_at = EXCLUDED.updated_at
+                """,
+                self.source_channel,
+                channel_id,
+                title,
+                datetime.now(timezone.utc),
+            )
+
 
 class TelegramPublisher:
     def __init__(
         self,
         client: httpx.AsyncClient,
         bot_token: str,
-        target_channel: str,
     ) -> None:
         self.client = client
         self.api_base = f"https://api.telegram.org/bot{bot_token}"
-        self.target_channel = target_channel
 
     async def _call(
         self,
         method: str,
         data: dict[str, Any],
         files: dict[str, tuple[str, bytes, str]] | None = None,
-    ) -> dict[str, Any]:
+    ) -> Any:
         url = f"{self.api_base}/{method}"
         for attempt in range(1, 9):
             try:
@@ -498,10 +527,34 @@ class TelegramPublisher:
                 description = str(payload.get("description", "Telegram request failed"))
                 description = description.replace(self.api_base, "[Telegram Bot API]")
                 raise TelegramAPIError(f"{method} failed: {description}")
-            result = payload.get("result")
-            return result if isinstance(result, dict) else {}
+            return payload.get("result")
 
         raise TelegramAPIError(f"{method} exceeded the retry limit.")
+
+    async def verify_polling_ready(self) -> int:
+        bot = await self._call("getMe", {})
+        if not isinstance(bot, dict) or not isinstance(bot.get("id"), int):
+            raise RuntimeError("Telegram did not return the bot account details.")
+
+        webhook = await self._call("getWebhookInfo", {})
+        if isinstance(webhook, dict) and webhook.get("url"):
+            raise RuntimeError(
+                "This bot token already has a webhook configured. Disable that webhook "
+                "before running this long-polling bot."
+            )
+        return bot["id"]
+
+    async def get_updates(self, offset: int | None) -> list[dict[str, Any]]:
+        data: dict[str, Any] = {
+            "timeout": 25,
+            "allowed_updates": '["message"]',
+        }
+        if offset is not None:
+            data["offset"] = offset
+        result = await self._call("getUpdates", data)
+        if not isinstance(result, list):
+            raise TelegramAPIError("getUpdates returned an unexpected response.")
+        return [update for update in result if isinstance(update, dict)]
 
     async def _download_media(self, url: str, max_bytes: int = 50 * 1024 * 1024) -> tuple[bytes, str]:
         try:
@@ -519,7 +572,7 @@ class TelegramPublisher:
             raise RuntimeError("Could not download media from the source post.") from None
         return b"".join(chunks), content_type.split(";", 1)[0]
 
-    async def _send_message(self, html_text: str) -> None:
+    async def _send_message(self, chat_id: str | int, html_text: str) -> None:
         if not html_text:
             return
         chunks = (
@@ -531,18 +584,33 @@ class TelegramPublisher:
             await self._call(
                 "sendMessage",
                 {
-                    "chat_id": self.target_channel,
+                    "chat_id": chat_id,
                     "text": chunk,
                     "parse_mode": "HTML",
                     "disable_web_page_preview": "true",
                 },
             )
 
-    async def publish(self, post: ChannelPost, cleaned_html: str) -> None:
+    async def send_admin_reply(self, chat_id: int, text: str) -> None:
+        await self._call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "disable_web_page_preview": "true",
+            },
+        )
+
+    async def publish(
+        self,
+        post: ChannelPost,
+        cleaned_html: str,
+        target_channel: str,
+    ) -> None:
         media_kind = "photo" if post.photo_url else "video" if post.video_url else None
         media_url = post.photo_url or post.video_url
         if not media_kind or not media_url:
-            await self._send_message(cleaned_html)
+            await self._send_message(target_channel, cleaned_html)
             return
 
         try:
@@ -557,7 +625,7 @@ class TelegramPublisher:
             await self._call(
                 "sendPhoto" if media_kind == "photo" else "sendVideo",
                 {
-                    "chat_id": self.target_channel,
+                    "chat_id": target_channel,
                     **({"caption": caption, "parse_mode": "HTML"} if caption else {}),
                 },
                 files={
@@ -574,11 +642,193 @@ class TelegramPublisher:
                 post.message_id,
                 exc,
             )
-            await self._send_message(cleaned_html)
+            await self._send_message(target_channel, cleaned_html)
             return
 
         if caption == "":
-            await self._send_message(cleaned_html)
+            await self._send_message(target_channel, cleaned_html)
+
+
+def is_telegram_admin(member: dict[str, Any]) -> bool:
+    return member.get("status") in {"administrator", "creator"}
+
+
+def can_telegram_bot_post(member: dict[str, Any]) -> bool:
+    return is_telegram_admin(member) and (
+        member.get("status") == "creator" or member.get("can_post_messages") is True
+    )
+
+
+class AdminCommandHandler:
+    def __init__(
+        self,
+        publisher: TelegramPublisher,
+        store: StateStore,
+        bot_id: int,
+    ) -> None:
+        self.publisher = publisher
+        self.store = store
+        self.bot_id = bot_id
+
+    async def _is_target_admin(self, target_id: str, user_id: int) -> bool:
+        try:
+            member = await self.publisher._call(
+                "getChatMember",
+                {"chat_id": target_id, "user_id": user_id},
+            )
+        except TelegramAPIError:
+            return False
+        return isinstance(member, dict) and is_telegram_admin(member)
+
+    async def _set_target(
+        self,
+        private_chat_id: int,
+        user_id: int,
+        requested_channel: str,
+    ) -> None:
+        if not requested_channel.startswith("@") and not re.fullmatch(
+            r"-100\d+", requested_channel
+        ):
+            await self.publisher.send_admin_reply(
+                private_chat_id,
+                "Use /settarget @channelusername or /settarget -1001234567890.",
+            )
+            return
+
+        try:
+            target = await self.publisher._call(
+                "getChat",
+                {"chat_id": requested_channel},
+            )
+            if not isinstance(target, dict) or target.get("type") != "channel":
+                await self.publisher.send_admin_reply(
+                    private_chat_id,
+                    "That destination could not be verified as a Telegram channel.",
+                )
+                return
+
+            target_id = str(target["id"])
+            bot_member = await self.publisher._call(
+                "getChatMember",
+                {"chat_id": target_id, "user_id": self.bot_id},
+            )
+            if not isinstance(bot_member, dict) or not can_telegram_bot_post(bot_member):
+                await self.publisher.send_admin_reply(
+                    private_chat_id,
+                    "Add this bot as a channel administrator with permission to post, then try again.",
+                )
+                return
+
+            if not await self._is_target_admin(target_id, user_id):
+                await self.publisher.send_admin_reply(
+                    private_chat_id,
+                    "Only an administrator of that channel can set it as the destination.",
+                )
+                return
+        except (TelegramAPIError, KeyError):
+            await self.publisher.send_admin_reply(
+                private_chat_id,
+                "I could not verify that channel. Add the bot as an administrator and check the channel name or ID.",
+            )
+            return
+
+        title = str(target.get("title") or target.get("username") or target_id)
+        await self.store.set_target_channel(target_id, title)
+        await self.publisher.send_admin_reply(
+            private_chat_id,
+            f"Destination set to {title}. New source posts will be sent there.",
+        )
+
+    async def handle_update(self, update: dict[str, Any]) -> None:
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return
+        chat = message.get("chat")
+        sender = message.get("from")
+        if (
+            not isinstance(chat, dict)
+            or chat.get("type") != "private"
+            or not isinstance(sender, dict)
+            or not isinstance(sender.get("id"), int)
+            or not isinstance(chat.get("id"), int)
+        ):
+            return
+
+        text = message.get("text")
+        if not isinstance(text, str) or not text.startswith("/"):
+            return
+        parts = text.split(maxsplit=1)
+        command = parts[0].split("@", 1)[0].casefold()
+        argument = parts[1].strip() if len(parts) == 2 else ""
+        private_chat_id = chat["id"]
+        user_id = sender["id"]
+
+        if command in {"/start", "/help"}:
+            await self.publisher.send_admin_reply(
+                private_chat_id,
+                "To choose the destination, add this bot as a channel administrator, "
+                "then send /settarget @channelusername here. For a private channel, "
+                "send /settarget followed by its -100... ID. Only an administrator "
+                "of that channel can select it. Use /target to check the current destination.",
+            )
+            return
+
+        if command == "/settarget":
+            if not argument:
+                await self.publisher.send_admin_reply(
+                    private_chat_id,
+                    "Send /settarget @channelusername or /settarget -1001234567890.",
+                )
+                return
+            await self._set_target(private_chat_id, user_id, argument)
+            return
+
+        if command == "/target":
+            configured = await self.store.get_target_channel()
+            if configured is None:
+                await self.publisher.send_admin_reply(
+                    private_chat_id,
+                    "No destination is set. Use /settarget @channelusername.",
+                )
+                return
+            target_id, title = configured
+            if not await self._is_target_admin(target_id, user_id):
+                await self.publisher.send_admin_reply(
+                    private_chat_id,
+                    "Only an administrator of the destination channel can view it.",
+                )
+                return
+            await self.publisher.send_admin_reply(
+                private_chat_id,
+                f"Current destination: {title}.",
+            )
+            return
+
+        await self.publisher.send_admin_reply(
+            private_chat_id,
+            "Commands: /settarget @channelusername, /target, /help.",
+        )
+
+    async def run(self) -> None:
+        offset: int | None = None
+        while True:
+            try:
+                updates = await self.publisher.get_updates(offset)
+                for update in updates:
+                    update_id = update.get("update_id")
+                    if isinstance(update_id, int):
+                        offset = update_id + 1
+                    try:
+                        await self.handle_update(update)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOGGER.error("Could not handle a Telegram admin command: %s", exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOGGER.error("Admin command polling failed: %s", exc)
+                await asyncio.sleep(5)
 
 
 async def poll_forever(
@@ -609,12 +859,18 @@ async def poll_forever(
         try:
             posts = await scraper.fetch_latest()
             last_message_id = await store.get_last_message_id()
+            configured_target = await store.get_target_channel()
             if last_message_id is None:
                 raise RuntimeError("Post cursor was not initialized.")
 
             for post in posts:
                 if post.message_id <= last_message_id:
                     continue
+                if configured_target is None:
+                    LOGGER.info(
+                        "Destination is not set; waiting for a channel administrator to use /settarget."
+                    )
+                    break
 
                 cleaned_html = clean_post_html(
                     post.html_text,
@@ -622,7 +878,7 @@ async def poll_forever(
                     settings.custom_footer,
                 )
                 if matches_keywords(cleaned_html, settings.include_keywords):
-                    await publisher.publish(post, cleaned_html)
+                    await publisher.publish(post, cleaned_html, configured_target[0])
                     LOGGER.info("Copied source post %s.", post.message_id)
                 else:
                     LOGGER.info("Skipped source post %s because it did not match filters.", post.message_id)
@@ -677,9 +933,18 @@ async def serve() -> None:
                 publisher = TelegramPublisher(
                     http_client,
                     settings.bot_token,
-                    settings.target_channel,
                 )
-                await poll_forever(settings, scraper, publisher, store)
+                bot_id = await publisher.verify_polling_ready()
+                commands = AdminCommandHandler(publisher, store, bot_id)
+                async with asyncio.TaskGroup() as task_group:
+                    task_group.create_task(
+                        poll_forever(settings, scraper, publisher, store),
+                        name="source-channel-poller",
+                    )
+                    task_group.create_task(
+                        commands.run(),
+                        name="telegram-admin-command-poller",
+                    )
             finally:
                 await pool.close()
     finally:

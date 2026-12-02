@@ -11,7 +11,7 @@ Copies new posts from a public Telegram channel to a destination channel, removi
 - `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
 - `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required bot env: `BOT_TOKEN`, `TARGET_CHANNEL`, `DATABASE_URL`
+- Required bot env: `BOT_TOKEN`, `DATABASE_URL`; choose the destination with `/settarget` in a private Telegram chat
 
 ## Stack
 
@@ -35,6 +35,7 @@ Copies new posts from a public Telegram channel to a destination channel, removi
 - Posts are sent as new Bot API messages, not forwards, so Telegram adds no “Forwarded from” header.
 - The initial source message ID is stored without copying the existing backlog.
 - The health handler returns a response without querying PostgreSQL.
+- The destination is stored in PostgreSQL after a channel administrator uses the private `/settarget` command; the bot independently verifies its posting permission.
 - PostgreSQL and Telegram cannot share a transaction; a crash after posting but before saving the cursor can retry that single post.
 
 ## Product

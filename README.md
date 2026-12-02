@@ -30,7 +30,7 @@ and promotional blocks that point to that channel.
 ## Configure locally
 
 1. Copy `.env.example` to `.env`.
-2. Set `BOT_TOKEN`, `TARGET_CHANNEL`, and `DATABASE_URL`.
+2. Set `BOT_TOKEN` and `DATABASE_URL`.
 3. Adjust `SOURCE_CHANNEL`, filters, or footer if needed.
 4. Install and run:
 
@@ -50,18 +50,27 @@ open `http://localhost:8080/health`.
 1. Open [@BotFather](https://t.me/BotFather), create a bot with `/newbot`, and
    save the token as a secret. Never commit the token or paste it into source
    files.
-2. Add the bot to your destination channel as an administrator and enable
+2. Add the bot to the destination channel as an administrator and enable
    permission to post messages.
-3. Set `TARGET_CHANNEL` to the destination channel's `@username` or numeric
-   `-100...` chat ID.
-4. Set `SOURCE_CHANNEL` to the public channel's name without `@`.
+3. Start a private chat with the bot and send `/start`.
+4. In the private chat, send `/settarget @channelusername`. For a private
+   channel, send `/settarget -100...chat_id`.
+5. The bot checks that you administer the selected channel and that it can post
+   there, then stores the destination in PostgreSQL. Use `/target` to confirm it.
+6. Set `SOURCE_CHANNEL` to the public source channel's name without `@`.
+
+The target is selected in Telegram, not through `TARGET_CHANNEL`. Only a user
+who is an administrator of the destination channel can set or view it. For
+private channels, use the channel's numeric `-100...` ID. The bot must already
+be an administrator with permission to post before `/settarget` can succeed.
 
 ## PostgreSQL
 
 Create a PostgreSQL database in Neon or Supabase and copy its connection string
 into `DATABASE_URL`. Use the provider's SSL-enabled connection string and keep
 `DATABASE_SSL=require` for hosted databases. The bot creates a small
-`channel_copy_state` table in that database on startup.
+`channel_copy_state` table and stores the selected destination in
+`channel_copy_settings`.
 
 The `/health` handler is independent of PostgreSQL and performs no database
 queries. The polling process itself requires a working `DATABASE_URL`.
@@ -85,7 +94,9 @@ queries. The polling process itself requires a working `DATABASE_URL`.
    settings. Set `BOT_TOKEN` as a secret. Do not include quotes around values.
 5. Set the health check path to `/health`. Render provides `PORT`; the app binds
    to it automatically.
-6. Deploy the service and confirm its health check is passing.
+6. Run only one instance of the service because it uses Telegram long polling.
+7. Deploy the service, then DM the bot `/start` and use `/settarget` as described
+   above. Confirm the Render health check is passing.
 
 ## UptimeRobot
 
@@ -101,7 +112,6 @@ queries. The polling process itself requires a working `DATABASE_URL`.
 | --- | --- | --- | --- |
 | `BOT_TOKEN` | Yes | — | Secret token from @BotFather |
 | `SOURCE_CHANNEL` | No | `jobs_in_ethio` | Public source channel, without `@` |
-| `TARGET_CHANNEL` | Yes | — | Destination `@username` or `-100...` ID |
 | `DATABASE_URL` | Yes | — | PostgreSQL connection URL |
 | `POLL_INTERVAL_SECONDS` | No | `60` | Delay between polling cycles; minimum 5 |
 | `INCLUDE_KEYWORDS` | No | empty | Comma-separated, case-insensitive filter |
@@ -126,6 +136,10 @@ older channel history.
 The scraper only sees posts available in Telegram's public web preview. A
 private/restricted channel, an unavailable preview, or media that Telegram does
 not expose publicly cannot be copied by this service.
+
+This service uses Telegram long polling for the admin commands. If this bot
+token already has a webhook configured or is being used by another polling
+process, resolve that conflict before starting this service.
 
 ## Tests
 

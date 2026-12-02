@@ -6,6 +6,9 @@ from main import (
     clean_post_html,
     database_dsn_and_ssl,
     health_handler,
+    can_telegram_bot_post,
+    is_telegram_admin,
+    AdminCommandHandler,
     matches_keywords,
     parse_public_channel_html,
     plain_text,
@@ -101,6 +104,108 @@ class RuntimeUtilityTests(unittest.TestCase):
 
         self.assertEqual(response.status, 200)
         self.assertEqual(response.text, "ok")
+
+    def test_destination_requires_bot_posting_permission(self):
+        self.assertTrue(can_telegram_bot_post({"status": "creator"}))
+        self.assertTrue(
+            can_telegram_bot_post(
+                {"status": "administrator", "can_post_messages": True}
+            )
+        )
+        self.assertFalse(
+            can_telegram_bot_post(
+                {"status": "administrator", "can_post_messages": False}
+            )
+        )
+        self.assertFalse(is_telegram_admin({"status": "member"}))
+
+
+class AdminCommandTests(unittest.TestCase):
+    def test_non_admin_cannot_set_destination(self):
+        class FakePublisher:
+            def __init__(self):
+                self.calls = []
+                self.replies = []
+
+            async def _call(self, method, data):
+                self.calls.append((method, data))
+                if method == "getChat":
+                    return {"id": -10012345, "type": "channel", "title": "Jobs"}
+                if data["user_id"] == 555:
+                    return {"status": "administrator", "can_post_messages": True}
+                return {"status": "member"}
+
+            async def send_admin_reply(self, chat_id, text):
+                self.replies.append((chat_id, text))
+
+        class FakeStore:
+            def __init__(self):
+                self.saved_target = None
+
+            async def set_target_channel(self, channel_id, title):
+                self.saved_target = (channel_id, title)
+
+        async def run_case():
+            publisher = FakePublisher()
+            store = FakeStore()
+            handler = AdminCommandHandler(publisher, store, bot_id=555)
+            await handler.handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 777, "type": "private"},
+                        "from": {"id": 888},
+                        "text": "/settarget @jobs_channel",
+                    }
+                }
+            )
+            return publisher, store
+
+        publisher, store = asyncio.run(run_case())
+
+        self.assertIsNone(store.saved_target)
+        self.assertIn("Only an administrator", publisher.replies[0][1])
+
+    def test_admin_can_set_destination_when_bot_can_post(self):
+        class FakePublisher:
+            def __init__(self):
+                self.replies = []
+
+            async def _call(self, method, data):
+                if method == "getChat":
+                    return {"id": -10012345, "type": "channel", "title": "Jobs"}
+                if data["user_id"] == 555:
+                    return {"status": "administrator", "can_post_messages": True}
+                return {"status": "administrator"}
+
+            async def send_admin_reply(self, chat_id, text):
+                self.replies.append((chat_id, text))
+
+        class FakeStore:
+            def __init__(self):
+                self.saved_target = None
+
+            async def set_target_channel(self, channel_id, title):
+                self.saved_target = (channel_id, title)
+
+        async def run_case():
+            publisher = FakePublisher()
+            store = FakeStore()
+            handler = AdminCommandHandler(publisher, store, bot_id=555)
+            await handler.handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 777, "type": "private"},
+                        "from": {"id": 888},
+                        "text": "/settarget @jobs_channel",
+                    }
+                }
+            )
+            return publisher, store
+
+        publisher, store = asyncio.run(run_case())
+
+        self.assertEqual(store.saved_target, ("-10012345", "Jobs"))
+        self.assertIn("Destination set to Jobs", publisher.replies[0][1])
 
 
 if __name__ == "__main__":
