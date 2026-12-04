@@ -19,6 +19,12 @@ from aiohttp import web
 from bs4 import BeautifulSoup, NavigableString
 from dotenv import load_dotenv
 
+from openrouter_rewriter import (
+    DEFAULT_OPENROUTER_MODEL,
+    OpenRouterRewriter,
+    RewriteError,
+)
+
 LOGGER = logging.getLogger("channel_copier")
 TELEGRAM_MESSAGE_LIMIT = 4096
 TELEGRAM_CAPTION_LIMIT = 1024
@@ -67,6 +73,8 @@ class Settings:
     remove_channels: tuple[str, ...]
     port: int
     database_ssl: str
+    openrouter_api_key: str
+    openrouter_model: str
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,12 @@ def load_settings() -> Settings:
         remove_channels=remove_channels,
         port=port,
         database_ssl=ssl_mode,
+        openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
+        openrouter_model=os.getenv(
+            "OPENROUTER_MODEL",
+            DEFAULT_OPENROUTER_MODEL,
+        ).strip()
+        or DEFAULT_OPENROUTER_MODEL,
     )
 
 
@@ -296,6 +310,56 @@ def matches_keywords(html_text: str, keywords: tuple[str, ...]) -> bool:
         return True
     text = plain_text(html_text).casefold()
     return any(keyword in text for keyword in keywords)
+
+
+def html_to_rewrite_text(html_text: str) -> str:
+    """Convert sanitized Telegram HTML to plain text while exposing link targets."""
+    soup = BeautifulSoup(html_text or "", "lxml")
+    for line_break in list(soup.find_all("br")):
+        line_break.replace_with("\n")
+
+    for anchor in list(soup.select("a[href]")):
+        href = str(anchor.get("href", "")).strip()
+        if not href.startswith(("http://", "https://")):
+            continue
+        label = anchor.get_text(" ", strip=True)
+        if href not in label:
+            anchor.replace_with(f"{label} ({href})" if label else href)
+
+    lines = [
+        re.sub(r"[ \t]+", " ", line).strip()
+        for line in soup.get_text("\n", strip=True).splitlines()
+    ]
+    return "\n".join(line for line in lines if line)
+
+
+async def prepare_post_for_publish(
+    source_html: str,
+    remove_channels: tuple[str, ...],
+    custom_footer: str,
+    include_keywords: tuple[str, ...],
+    *,
+    rewrite_enabled: bool,
+    rewriter: OpenRouterRewriter | None,
+) -> str | None:
+    """Clean, optionally rewrite, then clean again before publishing."""
+    original_html = clean_post_html(source_html, remove_channels)
+    filtered_html = clean_post_html(source_html, remove_channels, custom_footer)
+    if not matches_keywords(filtered_html, include_keywords):
+        return None
+    if not rewrite_enabled or not plain_text(original_html):
+        return filtered_html
+    if rewriter is None:
+        raise RewriteError(
+            "AI rewriting is enabled but OPENROUTER_API_KEY is not configured."
+        )
+
+    rewritten_text = await rewriter.rewrite(html_to_rewrite_text(original_html))
+    return clean_post_html(
+        html.escape(rewritten_text, quote=False),
+        remove_channels,
+        custom_footer,
+    )
 
 
 def telegram_text_length(html_text: str) -> int:
@@ -727,6 +791,25 @@ class StateStore:
                 user_id,
             )
 
+    async def get_ai_rewrite_enabled(self) -> bool:
+        async with self.pool.acquire() as connection:
+            value = await connection.fetchval(
+                "SELECT value FROM channel_copy_metadata WHERE key = 'ai_rewrite_enabled'"
+            )
+        return str(value).casefold() == "true" if value is not None else False
+
+    async def set_ai_rewrite_enabled(self, enabled: bool) -> None:
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO channel_copy_metadata (key, value)
+                VALUES ('ai_rewrite_enabled', $1)
+                ON CONFLICT (key)
+                DO UPDATE SET value = EXCLUDED.value
+                """,
+                "true" if enabled else "false",
+            )
+
 
 class TelegramPublisher:
     def __init__(
@@ -941,11 +1024,13 @@ async def poll_forever(
     settings: Settings,
     publisher: TelegramPublisher,
     store: StateStore,
+    rewriter: OpenRouterRewriter | None,
 ) -> None:
     while True:
         try:
             sources = await store.get_source_channels()
             configured_target = await store.get_target_channel()
+            rewrite_enabled = await store.get_ai_rewrite_enabled()
             for source_channel, source_title in sources:
                 try:
                     scraper = ChannelScraper(
@@ -977,36 +1062,18 @@ async def poll_forever(
                             )
                             break
 
-                        cleanup_values = [*settings.remove_channels, source_channel]
-                        title = scraper.channel_title
-                        if (
-                            title != f"@{source_channel}"
-                            and (len(title) >= 8 or " " in title.strip())
-                        ):
-                            cleanup_values.append(title)
-                        cleanup_channels = tuple(dict.fromkeys(cleanup_values))
-                        cleaned_html = clean_post_html(
-                            post.html_text,
-                            cleanup_channels,
-                            settings.custom_footer,
+                        await process_post(
+                            post,
+                            source_channel,
+                            source_title,
+                            scraper.channel_title,
+                            configured_target[0],
+                            settings,
+                            publisher,
+                            store,
+                            rewrite_enabled,
+                            rewriter,
                         )
-                        if matches_keywords(cleaned_html, settings.include_keywords):
-                            await publisher.publish(post, cleaned_html, configured_target[0])
-                            LOGGER.info(
-                                "Copied post %s from %s.",
-                                post.message_id,
-                                source_title,
-                            )
-                        else:
-                            LOGGER.info(
-                                "Skipped post %s from %s because it did not match filters.",
-                                post.message_id,
-                                source_title,
-                            )
-
-                        # Telegram and PostgreSQL cannot share a transaction;
-                        # a crash between publishing and saving can retry one post.
-                        await store.save_last_message_id(post.message_id, source_channel)
                         last_message_id = post.message_id
                 except asyncio.CancelledError:
                     raise
@@ -1018,6 +1085,49 @@ async def poll_forever(
             LOGGER.error("Polling cycle failed: %s", exc)
 
         await asyncio.sleep(settings.poll_interval_seconds)
+
+
+async def process_post(
+    post: ChannelPost,
+    source_channel: str,
+    source_title: str,
+    discovered_title: str,
+    target_channel: str,
+    settings: Settings,
+    publisher: TelegramPublisher,
+    store: StateStore,
+    rewrite_enabled: bool,
+    rewriter: OpenRouterRewriter | None,
+) -> None:
+    cleanup_values = [*settings.remove_channels, source_channel]
+    if (
+        discovered_title != f"@{source_channel}"
+        and (len(discovered_title) >= 8 or " " in discovered_title.strip())
+    ):
+        cleanup_values.append(discovered_title)
+    cleanup_channels = tuple(dict.fromkeys(cleanup_values))
+
+    cleaned_html = await prepare_post_for_publish(
+        post.html_text,
+        cleanup_channels,
+        settings.custom_footer,
+        settings.include_keywords,
+        rewrite_enabled=rewrite_enabled,
+        rewriter=rewriter,
+    )
+    if cleaned_html is None:
+        LOGGER.info(
+            "Skipped post %s from %s because it did not match filters.",
+            post.message_id,
+            source_title,
+        )
+    else:
+        await publisher.publish(post, cleaned_html, target_channel)
+        LOGGER.info("Copied post %s from %s.", post.message_id, source_title)
+
+    # Advance only after the post is sent or intentionally filtered. Rewrite
+    # failures raise before this checkpoint, so the post is retried next cycle.
+    await store.save_last_message_id(post.message_id, source_channel)
 
 
 async def health_handler(_: web.Request) -> web.Response:
@@ -1063,25 +1173,39 @@ async def serve() -> None:
                     settings.bot_token,
                 )
                 bot_id = await publisher.verify_polling_ready()
-                commands = AdminCommandHandler(
-                    publisher,
-                    store,
-                    bot_id,
-                    scraper_factory=ChannelScraper,
-                    telegram_api_error=TelegramAPIError,
-                    can_bot_post=can_telegram_bot_post,
-                    is_admin=is_telegram_admin,
-                    normalize_channel=normalize_public_channel_input,
+                rewriter = (
+                    OpenRouterRewriter(
+                        settings.openrouter_api_key,
+                        settings.openrouter_model,
+                    )
+                    if settings.openrouter_api_key
+                    else None
                 )
-                async with asyncio.TaskGroup() as task_group:
-                    task_group.create_task(
-                        poll_forever(settings, publisher, store),
-                        name="source-channel-poller",
+                try:
+                    commands = AdminCommandHandler(
+                        publisher,
+                        store,
+                        bot_id,
+                        scraper_factory=ChannelScraper,
+                        telegram_api_error=TelegramAPIError,
+                        can_bot_post=can_telegram_bot_post,
+                        is_admin=is_telegram_admin,
+                        normalize_channel=normalize_public_channel_input,
+                        rewrite_available=rewriter is not None,
+                        rewrite_model=settings.openrouter_model,
                     )
-                    task_group.create_task(
-                        commands.run(),
-                        name="telegram-admin-command-poller",
-                    )
+                    async with asyncio.TaskGroup() as task_group:
+                        task_group.create_task(
+                            poll_forever(settings, publisher, store, rewriter),
+                            name="source-channel-poller",
+                        )
+                        task_group.create_task(
+                            commands.run(),
+                            name="telegram-admin-command-poller",
+                        )
+                finally:
+                    if rewriter is not None:
+                        await rewriter.aclose()
             finally:
                 await pool.close()
     finally:

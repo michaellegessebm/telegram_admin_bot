@@ -19,6 +19,8 @@ source channel's name, `@handle`, matching `t.me` links, and related promotions.
   destination.
 - Supports optional keyword filtering and a plain-text footer.
 - Copies a photo or video when the public preview exposes its media URL.
+- Optionally rewrites post text and captions through OpenRouter; photos and videos
+  themselves are unchanged.
 - Serves `GET /health` with `200 OK`; the health handler does not query the
   database.
 
@@ -65,11 +67,32 @@ health locally, open `http://localhost:8080/health`.
    button to stop copying a source.
 7. The bot checks that a source's public preview is readable, records its
    latest post as the starting point, and copies newer posts only.
+8. To use AI rewriting, set `OPENROUTER_API_KEY` in the hosting provider's
+   secret settings, restart the service, and turn on **AI Rewrite settings** in
+   the bot's private button menu.
 
 Only an administrator of the destination can change the source list or view the
 saved destination. The bot must already be an administrator with permission to
 post. The `/settarget` command remains available, but the button menu is the
 recommended setup flow.
+
+## AI rewriting
+
+AI rewriting is off by default. In Render, add `OPENROUTER_API_KEY` as a secret
+in the service's Environment settings; do not commit it or paste it into chat.
+After the service restarts, a destination-channel administrator can enable or
+disable rewriting from **AI Rewrite settings** in the bot menu. `OPENROUTER_MODEL`
+can select a different OpenRouter model; the default is
+`qwen/qwen4-35b-a3b`.
+
+The bot removes the source channel identity before sending text to the model and
+cleans the response again before publishing. It asks the model to preserve
+meaning and factual details, and it rejects a rewrite that drops a URL, email, or
+numeric value. If the rewrite request fails or fails those checks, that post is
+not published and is retried on a later polling cycle rather than silently
+posting unrevised content. The post text is sent to OpenRouter only while this
+option is enabled. OpenRouter usage is billed through the user's OpenRouter
+account.
 
 ## PostgreSQL
 
@@ -119,6 +142,8 @@ queries. The polling process itself requires a working `DATABASE_URL`.
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `BOT_TOKEN` | Yes | — | Secret token from @BotFather |
+| `OPENROUTER_API_KEY` | No | unset | OpenRouter secret; required only to enable AI rewriting |
+| `OPENROUTER_MODEL` | No | `qwen/qwen4-35b-a3b` | OpenRouter model used for rewriting |
 | `SOURCE_CHANNEL` | No | `jobs_in_ethio` | Initial public source channel, without `@` |
 | `DATABASE_URL` | Yes | — | PostgreSQL connection URL |
 | `POLL_INTERVAL_SECONDS` | No | `60` | Delay between polling cycles; minimum 5 |

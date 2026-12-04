@@ -1,9 +1,12 @@
 import asyncio
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from main import (
     ChannelScraper,
     ChannelPost,
+    Settings,
     clean_post_html,
     database_dsn_and_ssl,
     health_handler,
@@ -11,15 +14,24 @@ from main import (
     extract_public_channel_title,
     is_telegram_admin,
     TelegramAPIError,
+    html_to_rewrite_text,
+    load_settings,
     matches_keywords,
     normalize_public_channel_input,
     parse_public_channel_html,
     plain_text,
+    prepare_post_for_publish,
+    process_post,
+)
+from openrouter_rewriter import (
+    DEFAULT_OPENROUTER_MODEL,
+    OpenRouterRewriter,
+    RewriteError,
 )
 from telegram_admin import AdminCommandHandler
 
 
-def make_admin_handler(publisher, store):
+def make_admin_handler(publisher, store, *, rewrite_available=False):
     return AdminCommandHandler(
         publisher,
         store,
@@ -29,6 +41,8 @@ def make_admin_handler(publisher, store):
         can_bot_post=can_telegram_bot_post,
         is_admin=is_telegram_admin,
         normalize_channel=normalize_public_channel_input,
+        rewrite_available=rewrite_available,
+        rewrite_model=DEFAULT_OPENROUTER_MODEL,
     )
 
 
@@ -135,6 +149,190 @@ class PublicPreviewParsingTests(unittest.TestCase):
         self.assertIsNone(
             normalize_public_channel_input("https://example.com/some_channel")
         )
+
+
+class OpenRouterRewriteTests(unittest.TestCase):
+    class FakeClient:
+        def __init__(self, *, content=None, error=None):
+            self.request = None
+            self.content = content
+            self.error = error
+            self.chat = SimpleNamespace(completions=self)
+
+        async def create(self, **request):
+            self.request = request
+            if self.error is not None:
+                raise self.error
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=self.content),
+                    )
+                ]
+            )
+
+    def test_rewrite_preserves_links_emails_and_numbers(self):
+        source = (
+            "Apply before 30 June 2026. Salary $1,250. Phone +251 911-234-567. "
+            "Link https://jobs.example/apply/42 and email jobs@example.test."
+        )
+        client = self.FakeClient(content=source)
+        rewriter = OpenRouterRewriter("test-only-key", client=client)
+
+        rewritten = asyncio.run(rewriter.rewrite(source))
+
+        self.assertEqual(rewritten, source)
+        self.assertEqual(client.request["model"], DEFAULT_OPENROUTER_MODEL)
+        self.assertEqual(client.request["max_tokens"], 8192)
+
+    def test_rejects_rewrite_that_drops_a_protected_detail(self):
+        client = self.FakeClient(content="Apply for the role.")
+        rewriter = OpenRouterRewriter("test-only-key", client=client)
+
+        with self.assertRaises(RewriteError):
+            asyncio.run(
+                rewriter.rewrite(
+                    "Apply at https://jobs.example/apply before 2026-07-30."
+                )
+            )
+
+    def test_provider_errors_do_not_expose_exception_text(self):
+        client = self.FakeClient(error=RuntimeError("sensitive-provider-response"))
+        rewriter = OpenRouterRewriter("test-only-key", client=client)
+
+        with self.assertRaises(RewriteError) as raised:
+            asyncio.run(rewriter.rewrite("Rewrite this vacancy."))
+
+        self.assertNotIn("sensitive-provider-response", str(raised.exception))
+
+    def test_model_can_be_overridden_in_runtime_environment(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "BOT_TOKEN": "test-token",
+                "DATABASE_URL": "postgresql://localhost/test",
+                "OPENROUTER_API_KEY": "",
+                "OPENROUTER_MODEL": "qwen/custom-model",
+            },
+            clear=True,
+        ):
+            settings = load_settings()
+
+        self.assertEqual(settings.openrouter_model, "qwen/custom-model")
+
+    def test_rewrite_input_contains_anchor_url_after_attribution_cleanup(self):
+        cleaned = clean_post_html(
+            '<p>New role from @source_channel. <a href="https://jobs.example/apply">Apply here</a></p>',
+            ("source_channel",),
+        )
+
+        rewrite_input = html_to_rewrite_text(cleaned)
+
+        self.assertNotIn("source_channel", rewrite_input)
+        self.assertIn("Apply here", rewrite_input)
+        self.assertIn("https://jobs.example/apply", rewrite_input)
+
+    def test_rewrite_is_disabled_without_calling_provider(self):
+        class FakeRewriter:
+            async def rewrite(self, text):
+                raise AssertionError("rewriter should not be called when disabled")
+
+        result = asyncio.run(
+            prepare_post_for_publish(
+                "Original vacancy text.",
+                (),
+                "Channel footer",
+                (),
+                rewrite_enabled=False,
+                rewriter=FakeRewriter(),
+            )
+        )
+
+        self.assertIn("Original vacancy text.", plain_text(result))
+        self.assertIn("Channel footer", plain_text(result))
+
+    def test_rewritten_text_is_cleaned_again_and_keeps_footer(self):
+        class FakeRewriter:
+            def __init__(self):
+                self.received = ""
+
+            async def rewrite(self, text):
+                self.received = text
+                return "A new vacancy. @source_channel https://jobs.example/apply"
+
+        rewriter = FakeRewriter()
+        result = asyncio.run(
+            prepare_post_for_publish(
+                '<p>Hiring now. <a href="https://jobs.example/apply">Apply</a> @source_channel</p>',
+                ("source_channel",),
+                "Follow our updates",
+                (),
+                rewrite_enabled=True,
+                rewriter=rewriter,
+            )
+        )
+
+        self.assertIn("https://jobs.example/apply", rewriter.received)
+        self.assertNotIn("source_channel", rewriter.received)
+        self.assertNotIn("source_channel", plain_text(result))
+        self.assertIn("https://jobs.example/apply", plain_text(result))
+        self.assertIn("Follow our updates", plain_text(result))
+
+    def test_rewrite_failure_does_not_publish_or_checkpoint_post(self):
+        class FakeRewriter:
+            async def rewrite(self, text):
+                raise RewriteError("Provider failed.")
+
+        class FakePublisher:
+            def __init__(self):
+                self.published = []
+
+            async def publish(self, post, cleaned_html, target_channel):
+                self.published.append((post, cleaned_html, target_channel))
+
+        class FakeStore:
+            def __init__(self):
+                self.checkpoints = []
+
+            async def save_last_message_id(self, message_id, source_channel):
+                self.checkpoints.append((message_id, source_channel))
+
+        settings = Settings(
+            bot_token="test-token",
+            source_channel="source_channel",
+            database_url="postgresql://localhost/test",
+            poll_interval_seconds=60,
+            include_keywords=(),
+            custom_footer="",
+            remove_channels=("source_channel",),
+            port=8080,
+            database_ssl="disable",
+            openrouter_api_key="",
+            openrouter_model=DEFAULT_OPENROUTER_MODEL,
+        )
+        publisher = FakePublisher()
+        store = FakeStore()
+        post = ChannelPost(message_id=7, html_text="A vacancy.")
+
+        async def run_case():
+            with self.assertRaises(RewriteError):
+                await process_post(
+                    post,
+                    "source_channel",
+                    "@source_channel",
+                    "@source_channel",
+                    "-100123",
+                    settings,
+                    publisher,
+                    store,
+                    True,
+                    FakeRewriter(),
+                )
+
+        asyncio.run(run_case())
+
+        self.assertEqual(publisher.published, [])
+        self.assertEqual(store.checkpoints, [])
 
 
 class RuntimeUtilityTests(unittest.TestCase):
@@ -298,6 +496,164 @@ class AdminCommandTests(unittest.TestCase):
         ]
         self.assertIn("destination:open", callback_data)
         self.assertIn("sources:open", callback_data)
+        self.assertIn("rewrite:open", callback_data)
+
+    def test_destination_admin_can_enable_ai_rewriting_from_buttons(self):
+        class FakePublisher:
+            def __init__(self):
+                self.edited = []
+
+            async def answer_callback(self, callback_query_id):
+                return None
+
+            async def _call(self, method, data):
+                return {"status": "administrator"}
+
+            async def edit_admin_message(self, chat_id, message_id, text, keyboard=None):
+                self.edited.append((text, keyboard))
+
+        class FakeStore:
+            def __init__(self):
+                self.enabled = False
+
+            async def get_target_channel(self):
+                return ("-100123", "Destination")
+
+            async def get_ai_rewrite_enabled(self):
+                return self.enabled
+
+            async def set_ai_rewrite_enabled(self, enabled):
+                self.enabled = enabled
+
+        async def run_case():
+            publisher = FakePublisher()
+            store = FakeStore()
+            handler = make_admin_handler(
+                publisher,
+                store,
+                rewrite_available=True,
+            )
+            await handler.handle_update(
+                {
+                    "callback_query": {
+                        "id": "query",
+                        "message": {
+                            "chat": {"id": 777, "type": "private"},
+                            "message_id": 3,
+                        },
+                        "from": {"id": 888},
+                        "data": "rewrite:toggle",
+                    }
+                }
+            )
+            return publisher, store
+
+        publisher, store = asyncio.run(run_case())
+
+        self.assertTrue(store.enabled)
+        self.assertIn("currently ON", publisher.edited[-1][0])
+
+    def test_rewrite_cannot_be_enabled_without_openrouter_secret(self):
+        class FakePublisher:
+            def __init__(self):
+                self.edited = []
+
+            async def answer_callback(self, callback_query_id):
+                return None
+
+            async def _call(self, method, data):
+                return {"status": "administrator"}
+
+            async def edit_admin_message(self, chat_id, message_id, text, keyboard=None):
+                self.edited.append(text)
+
+        class FakeStore:
+            enabled = False
+
+            async def get_target_channel(self):
+                return ("-100123", "Destination")
+
+            async def get_ai_rewrite_enabled(self):
+                return self.enabled
+
+            async def set_ai_rewrite_enabled(self, enabled):
+                self.enabled = enabled
+
+        async def run_case():
+            publisher = FakePublisher()
+            store = FakeStore()
+            handler = make_admin_handler(publisher, store, rewrite_available=False)
+            await handler.handle_update(
+                {
+                    "callback_query": {
+                        "id": "query",
+                        "message": {
+                            "chat": {"id": 777, "type": "private"},
+                            "message_id": 3,
+                        },
+                        "from": {"id": 888},
+                        "data": "rewrite:toggle",
+                    }
+                }
+            )
+            return publisher, store
+
+        publisher, store = asyncio.run(run_case())
+
+        self.assertFalse(store.enabled)
+        self.assertIn("OPENROUTER_API_KEY", publisher.edited[-1])
+
+    def test_non_admin_cannot_toggle_rewriting(self):
+        class FakePublisher:
+            async def answer_callback(self, callback_query_id):
+                return None
+
+            async def _call(self, method, data):
+                return {"status": "member"}
+
+            async def edit_admin_message(self, chat_id, message_id, text, keyboard=None):
+                return None
+
+            async def send_admin_reply(self, chat_id, text, keyboard=None):
+                return None
+
+        class FakeStore:
+            enabled = False
+
+            async def get_target_channel(self):
+                return ("-100123", "Destination")
+
+            async def get_ai_rewrite_enabled(self):
+                return self.enabled
+
+            async def set_ai_rewrite_enabled(self, enabled):
+                self.enabled = enabled
+
+        async def run_case():
+            store = FakeStore()
+            handler = make_admin_handler(
+                FakePublisher(),
+                store,
+                rewrite_available=True,
+            )
+            await handler.handle_update(
+                {
+                    "callback_query": {
+                        "id": "query",
+                        "message": {
+                            "chat": {"id": 777, "type": "private"},
+                            "message_id": 3,
+                        },
+                        "from": {"id": 888},
+                        "data": "rewrite:toggle",
+                    }
+                }
+            )
+            return store
+
+        store = asyncio.run(run_case())
+
+        self.assertFalse(store.enabled)
 
 
 if __name__ == "__main__":

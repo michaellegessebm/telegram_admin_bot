@@ -22,6 +22,8 @@ class AdminCommandHandler:
         can_bot_post: Any,
         is_admin: Any,
         normalize_channel: Any,
+        rewrite_available: bool = False,
+        rewrite_model: str = "",
     ) -> None:
         self.publisher = publisher
         self.store = store
@@ -31,6 +33,8 @@ class AdminCommandHandler:
         self.can_bot_post = can_bot_post
         self.is_admin = is_admin
         self.normalize_channel = normalize_channel
+        self.rewrite_available = rewrite_available
+        self.rewrite_model = rewrite_model
 
     @staticmethod
     def home_keyboard() -> dict[str, Any]:
@@ -40,6 +44,7 @@ class AdminCommandHandler:
                     {"text": "Set destination", "callback_data": "destination:open"},
                     {"text": "Source channels", "callback_data": "sources:open"},
                 ],
+                [{"text": "AI Rewrite settings", "callback_data": "rewrite:open"}],
                 [{"text": "Help", "callback_data": "menu:help"}],
             ]
         }
@@ -301,6 +306,40 @@ class AdminCommandHandler:
             {"inline_keyboard": rows},
         )
 
+    async def _show_rewrite(
+        self,
+        user_id: int,
+        chat_id: int,
+        message_id: int | None,
+    ) -> None:
+        if await self._require_destination_admin(user_id, chat_id, message_id) is None:
+            return
+        enabled = await self.store.get_ai_rewrite_enabled()
+        if self.rewrite_available:
+            text = (
+                f"AI rewriting is currently {'ON' if enabled else 'OFF'}.\n"
+                f"Model: {self.rewrite_model}"
+            )
+            action_label = "Turn off AI rewrite" if enabled else "Turn on AI rewrite"
+        else:
+            text = (
+                f"AI rewriting is currently {'ON' if enabled else 'OFF'}, but no OpenRouter "
+                "key is available to this service. Add OPENROUTER_API_KEY in Render's "
+                "Environment settings, then restart the service."
+            )
+            action_label = "Turn off AI rewrite" if enabled else "Set up OpenRouter first"
+        await self._present(
+            chat_id,
+            message_id,
+            text,
+            {
+                "inline_keyboard": [
+                    [{"text": action_label, "callback_data": "rewrite:toggle"}],
+                    [{"text": "Back to menu", "callback_data": "menu:home"}],
+                ]
+            },
+        )
+
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
         query_id = callback.get("id")
         if isinstance(query_id, str):
@@ -371,6 +410,25 @@ class AdminCommandHandler:
                     "Send a public channel @username or t.me link. I’ll check that its public posts are readable.",
                     self.cancel_keyboard(),
                 )
+        elif data == "rewrite:open":
+            await self._show_rewrite(user_id, chat_id, message_id)
+        elif data == "rewrite:toggle":
+            if await self._require_destination_admin(user_id, chat_id, message_id) is not None:
+                enabled = await self.store.get_ai_rewrite_enabled()
+                if enabled:
+                    await self.store.set_ai_rewrite_enabled(False)
+                elif not self.rewrite_available:
+                    await self._present(
+                        chat_id,
+                        message_id,
+                        "To enable AI rewriting, add OPENROUTER_API_KEY to Render's "
+                        "Environment settings and restart the service.",
+                        self.back_keyboard(),
+                    )
+                    return
+                else:
+                    await self.store.set_ai_rewrite_enabled(True)
+                await self._show_rewrite(user_id, chat_id, message_id)
         elif data.startswith("source:remove:"):
             source_channel = data.removeprefix("source:remove:")
             if (

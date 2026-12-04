@@ -15,7 +15,7 @@ Copies new posts from several public Telegram channels to one destination, using
 
 ## Stack
 
-- Python 3.11+, aiohttp, asyncpg, HTTPX, BeautifulSoup, lxml
+- Python 3.11+, aiohttp, asyncpg, HTTPX, BeautifulSoup, lxml, OpenAI-compatible OpenRouter client
 - pnpm workspaces, Node.js 24, TypeScript 5.9 (shared workspace services)
 - API: Express 5
 - DB: PostgreSQL + Drizzle ORM
@@ -25,9 +25,10 @@ Copies new posts from several public Telegram channels to one destination, using
 
 ## Where things live
 
-- `main.py` — multi-source scraper, cleanup, Bot API publishing, database cursors, and `/health`
+- `main.py` — multi-source scraper, cleanup, optional AI rewrite, Bot API publishing, database cursors, and `/health`
 - `telegram_admin.py` — private inline-button menu and admin-only channel management
-- `tests/test_main.py` — cleanup and public-preview parser tests
+- `openrouter_rewriter.py` — optional OpenRouter text rewrite and protected-detail checks
+- `tests/test_main.py` — cleanup, public-preview parser, rewrite, and admin-toggle tests
 - `requirements.txt` — Python runtime dependencies
 - `.env.example` and `README.md` — runtime configuration and deployment instructions
 
@@ -37,6 +38,8 @@ Copies new posts from several public Telegram channels to one destination, using
 - The initial source message ID is stored without copying the existing backlog.
 - The health handler returns a response without querying PostgreSQL.
 - The destination and source list are managed through private-chat inline buttons; the bot verifies destination-admin and posting permissions.
+- AI rewriting is off by default and can be toggled by a destination administrator; set `OPENROUTER_API_KEY` as a hosting-provider secret to use it.
+- Rewrite failures do not publish the original text or advance the source cursor, so the post is retried on a later polling cycle.
 - PostgreSQL and Telegram cannot share a transaction; a crash after posting but before saving the cursor can retry that single post.
 
 ## Product

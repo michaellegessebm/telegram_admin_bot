@@ -4,3 +4,4 @@ beautifulsoup4>=4.15.0
 httpx>=0.29.0
 lxml>=6.2.1
 python-dotenv>=1.2.4
+openai
